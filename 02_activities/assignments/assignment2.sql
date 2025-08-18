@@ -20,6 +20,11 @@ The `||` values concatenate the columns into strings.
 Edit the appropriate columns -- you're making two edits -- and the NULL rows will be fixed. 
 All the other rows will remain the same.) */
 
+SELECT 
+  product_name || ', ' || 
+  COALESCE(product_size, '') || ' (' || 
+  COALESCE(product_qty_type, 'unit') || ')'
+FROM product;
 
 
 --Windowed Functions
@@ -32,17 +37,47 @@ each new market date for each customer, or select only the unique market dates p
 (without purchase details) and number those visits. 
 HINT: One of these approaches uses ROW_NUMBER() and one uses DENSE_RANK(). */
 
+/*Approach using ROW_NUMBER() */
+SELECT
+  customer_id,
+  market_date,
+  ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY market_date) AS visit_number
+FROM customer_purchases;
 
+/*Approach using DENSE_RANK() selecting distinct market dates */
+SELECT
+  customer_id,
+  market_date,
+  DENSE_RANK() OVER (PARTITION BY customer_id ORDER BY market_date) AS visit_number
+FROM ( SELECT DISTINCT customer_id, market_date FROM customer_purchases ) visits;
 
 /* 2. Reverse the numbering of the query from a part so each customer’s most recent visit is labeled 1, 
 then write another query that uses this one as a subquery (or temp table) and filters the results to 
 only the customer’s most recent visit. */
 
+/*Reversing the result to customer's most recent visit */
+SELECT
+  customer_id,
+  market_date,
+  ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY market_date DESC) AS visit_number
+FROM customer_purchases;
+
+
+/*Using Temporary table */
+
+DROP TABLE IF EXISTS temp.customer_visits;
+CREATE TEMP TABLE IF NOT EXISTS temp.customer_visits AS  
+	SELECT *, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY market_date DESC) AS visit_number  
+FROM customer_purchases;
+
+SELECT * FROM temp.customer_visits WHERE visit_number = 1;
 
 
 /* 3. Using a COUNT() window function, include a value along with each row of the 
 customer_purchases table that indicates how many different times that customer has purchased that product_id. */
 
+
+SELECT  *, COUNT(*) OVER (PARTITION BY customer_id, product_id) AS count_cstmr_prod_purchase FROM customer_purchases;
 
 
 -- String manipulations
@@ -57,10 +92,23 @@ Remove any trailing or leading whitespaces. Don't just use a case statement for 
 
 Hint: you might need to use INSTR(product_name,'-') to find the hyphens. INSTR will help split the column. */
 
-
+SELECT p.*, p.product_name,
+	TRIM(CASE
+      WHEN INSTR(p.product_name, '-') > 0
+			THEN SUBSTR(p.product_name, INSTR(p.product_name, '-') + 1)
+		ELSE NULL
+    END) AS description
+FROM product p;
 
 /* 2. Filter the query to show any product_size value that contain a number with REGEXP. */
-
+SELECT p.*, p.product_name,
+	TRIM(CASE
+      WHEN INSTR(p.product_name, '-') > 0
+			THEN SUBSTR(p.product_name, INSTR(p.product_name, '-') + 1)
+		ELSE NULL
+    END) AS description
+FROM product p
+WHERE p.product_size REGEXP '[0-9]';
 
 
 -- UNION
@@ -74,7 +122,34 @@ HINT: There are a possibly a few ways to do this query, but if you're struggling
 with a UNION binding them. */
 
 
+DROP TABLE IF EXISTS temp.date_sales;
+DROP TABLE IF EXISTS temp.date_sales_ranked;
 
+CREATE TEMP TABLE IF NOT EXISTS temp.date_sales AS  
+  SELECT
+    market_date,
+    SUM(quantity * cost_to_customer_per_qty) AS total_sales
+  FROM customer_purchases
+  GROUP BY market_date;
+
+CREATE TEMP TABLE IF NOT EXISTS temp.date_sales_ranked AS  
+  SELECT
+    market_date,
+    total_sales,
+    DENSE_RANK() OVER (ORDER BY total_sales DESC) AS best_day_rank,
+    DENSE_RANK() OVER (ORDER BY total_sales ASC) AS worst_day_rank
+  FROM date_sales;
+
+
+SELECT market_date, total_sales, 'Best Day' AS day
+FROM temp.date_sales_ranked
+WHERE best_day_rank = 1
+
+UNION
+
+SELECT market_date, total_sales, 'Worst Day' AS day
+FROM temp.date_sales_ranked
+WHERE worst_day_rank = 1;
 
 /* SECTION 3 */
 
@@ -88,7 +163,15 @@ Remember, CROSS JOIN will explode your table rows, so CROSS JOIN should likely b
 Think a bit about the row counts: how many distinct vendors, product names are there (x)?
 How many customers are there (y). 
 Before your final group by you should have the product of those two queries (x*y).  */
-
+SELECT 
+  v.vendor_name,
+  p.product_name,
+  (customer_count * vi.original_price * 5) AS potential_sales_per_product
+FROM vendor_inventory vi
+	JOIN vendor v ON vi.vendor_id = v.vendor_id
+		JOIN product p ON vi.product_id = p.product_id
+			CROSS JOIN (SELECT COUNT(*) AS customer_count FROM customer) 
+GROUP BY v.vendor_name, p.product_name, vi.original_price;
 
 
 -- INSERT
@@ -97,18 +180,22 @@ This table will contain only products where the `product_qty_type = 'unit'`.
 It should use all of the columns from the product table, as well as a new column for the `CURRENT_TIMESTAMP`.  
 Name the timestamp column `snapshot_timestamp`. */
 
-
+CREATE TABLE product_units AS
+	SELECT *,CURRENT_TIMESTAMP AS snapshot_timestamp
+	FROM product
+	WHERE product_qty_type = 'unit';
 
 /*2. Using `INSERT`, add a new row to the product_units table (with an updated timestamp). 
 This can be any product you desire (e.g. add another record for Apple Pie). */
 
-
+INSERT INTO product_units (product_id, product_name, product_size, product_category_id, product_qty_type, snapshot_timestamp) VALUES (100, 'Mango Pie', 'Large', 1, 'unit', CURRENT_TIMESTAMP);
 
 -- DELETE
 /* 1. Delete the older record for the whatever product you added. 
 
 HINT: If you don't specify a WHERE clause, you are going to have a bad time.*/
 
+DELETE FROM product_units WHERE product_id = 100 AND product_name = 'Mango Pie';
 
 
 -- UPDATE
@@ -128,6 +215,39 @@ Finally, make sure you have a WHERE statement to update the right row,
 	you'll need to use product_units.product_id to refer to the correct row within the product_units table. 
 When you have all of these components, you can run the update statement. */
 
+ALTER TABLE product_units ADD current_quantity INT;
 
 
+/*Determining last single quantity with a sum() per product and coalesce */
+	SELECT *, COALESCE(
+					(SELECT SUM(vi.quantity) 
+					FROM vendor_inventory vi 
+					WHERE vi.product_id = pu.product_id 
+					AND vi.market_date = 
+						(SELECT MAX(vi2.market_date)
+							FROM vendor_inventory vi2
+							WHERE vi2.product_id = pu.product_id
+						)
+					), 
+				0) 
+	FROM product_units pu
+	WHERE pu.product_qty_type = 'unit';
+
+
+/*UPDATE statement with WHERE clause */
+
+UPDATE product_units AS pu 
+SET current_quantity = 
+		COALESCE(
+				(SELECT SUM(vi.quantity) 
+					FROM vendor_inventory vi 
+					WHERE vi.product_id = pu.product_id 
+					AND vi.market_date = 
+						(SELECT MAX(vi2.market_date)
+							FROM vendor_inventory vi2
+							WHERE vi2.product_id = pu.product_id
+						)
+				), 
+		0) 
+WHERE pu.product_qty_type = 'unit';
 
